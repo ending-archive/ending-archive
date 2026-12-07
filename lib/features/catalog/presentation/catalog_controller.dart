@@ -1,0 +1,105 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../data/catalog_repository.dart';
+import '../domain/book.dart';
+
+class CatalogController extends AsyncNotifier<CatalogResult> {
+  @override
+  Future<CatalogResult> build() => ref.read(catalogRepositoryProvider).load();
+
+  Future<void> refresh() async {
+    try {
+      state = AsyncData(await ref.read(catalogRepositoryProvider).load());
+    } catch (e, s) {
+      if (state.valueOrNull == null) state = AsyncError(e, s);
+    }
+  }
+
+  Future<void> reloadLocal() async {
+    final cur = state.valueOrNull;
+    if (cur == null) return;
+    state = AsyncData(
+        CatalogResult(await ref.read(catalogRepositoryProvider).all(), offline: cur.offline));
+  }
+}
+
+final catalogControllerProvider =
+    AsyncNotifierProvider<CatalogController, CatalogResult>(CatalogController.new);
+
+/// Download progress (0..1) keyed by book id.
+class DownloadsController extends Notifier<Map<int, double>> {
+  @override
+  Map<int, double> build() => const {};
+
+  Future<void> start(Book b) async {
+    if (state.containsKey(b.id)) return;
+    state = {...state, b.id: 0};
+    try {
+      await ref.read(catalogRepositoryProvider).download(
+            b,
+            (v) => state = {...state, b.id: v},
+          );
+    } finally {
+      state = Map.of(state)..remove(b.id);
+      await ref.read(catalogControllerProvider.notifier).reloadLocal();
+    }
+  }
+}
+
+final downloadsProvider =
+    NotifierProvider<DownloadsController, Map<int, double>>(DownloadsController.new);
+
+enum SortOrder { newest, oldest, titleAz, titleZa, author }
+
+enum StatusFilter { all, downloaded, unread, inProgress, lastRead }
+
+@immutable
+class BrowseState {
+  const BrowseState({this.query = '', this.sort = SortOrder.newest, this.filter = StatusFilter.all});
+  final String query;
+  final SortOrder sort;
+  final StatusFilter filter;
+
+  BrowseState copyWith({String? query, SortOrder? sort, StatusFilter? filter}) =>
+      BrowseState(query: query ?? this.query, sort: sort ?? this.sort, filter: filter ?? this.filter);
+}
+
+class BrowseController extends Notifier<BrowseState> {
+  @override
+  BrowseState build() => const BrowseState();
+  void set(BrowseState s) => state = s;
+}
+
+final browseProvider = NotifierProvider<BrowseController, BrowseState>(BrowseController.new);
+
+final visibleBooksProvider = Provider<AsyncValue<List<Book>>>((ref) {
+  final s = ref.watch(browseProvider);
+  return ref.watch(catalogControllerProvider).whenData((r) {
+    final q = s.query.trim().toLowerCase();
+    final list = r.books.where((b) {
+      final match = q.isEmpty || b.title.toLowerCase().contains(q) || b.author.toLowerCase().contains(q);
+      final ok = switch (s.filter) {
+        StatusFilter.all => true,
+        StatusFilter.downloaded => b.isDownloaded,
+        StatusFilter.unread => b.isUnread,
+        StatusFilter.inProgress => b.inProgress,
+        StatusFilter.lastRead => b.lastReadAt != null,
+      };
+      return match && ok;
+    }).toList();
+    int cmp(Book a, Book b) => switch (s.sort) {
+          SortOrder.newest => b.added.compareTo(a.added),
+          SortOrder.oldest => a.added.compareTo(b.added),
+          SortOrder.titleAz => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+          SortOrder.titleZa => b.title.toLowerCase().compareTo(a.title.toLowerCase()),
+          SortOrder.author => a.author.toLowerCase().compareTo(b.author.toLowerCase()),
+        };
+    if (s.filter == StatusFilter.lastRead) {
+      list.sort((a, b) => b.lastReadAt!.compareTo(a.lastReadAt!));
+    } else {
+      list.sort(cmp);
+    }
+    return list;
+  });
+});
