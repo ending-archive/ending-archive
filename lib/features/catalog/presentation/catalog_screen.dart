@@ -31,6 +31,7 @@ class _CatalogScreenState extends ConsumerState<CatalogScreen> {
         StatusFilter.all => 0,
         StatusFilter.downloaded => 1,
         StatusFilter.inProgress => 2,
+        StatusFilter.finished => 3,
         _ => null,
       };
 
@@ -86,7 +87,7 @@ class _CatalogScreenState extends ConsumerState<CatalogScreen> {
         selectedIndex: _drawerIndex(browse.filter),
         onDestinationSelected: (i) {
           Navigator.pop(context);
-          if (i == 3) {
+          if (i == 4) {
             showModalBottomSheet<void>(
                 context: context, builder: (_) => const CacheSheet());
             return;
@@ -94,7 +95,8 @@ class _CatalogScreenState extends ConsumerState<CatalogScreen> {
           final f = [
             StatusFilter.all,
             StatusFilter.downloaded,
-            StatusFilter.inProgress
+            StatusFilter.inProgress,
+            StatusFilter.finished,
           ][i];
           ref.read(browseProvider.notifier).set(browse.copyWith(filter: f));
         },
@@ -105,15 +107,16 @@ class _CatalogScreenState extends ConsumerState<CatalogScreen> {
                 style: TextStyle(fontFamily: 'serif', fontSize: 24)),
           ),
           NavigationDrawerDestination(
-              icon: Icon(Icons.library_books_outlined),
-              label: Text('All Books')),
+              icon: Icon(Icons.menu_book_outlined), label: Text('All Books')),
           NavigationDrawerDestination(
               icon: Icon(Icons.download_done), label: Text('Downloaded')),
           NavigationDrawerDestination(
               icon: Icon(Icons.auto_stories_outlined),
               label: Text('In Progress')),
           NavigationDrawerDestination(
-              icon: Icon(Icons.delete_sweep_outlined),
+              icon: Icon(Icons.check_circle_outline), label: Text('Finished')),
+          NavigationDrawerDestination(
+              icon: Icon(Icons.construction_outlined),
               label: Text('Manage Cache')),
         ],
       ),
@@ -128,7 +131,9 @@ class _CatalogScreenState extends ConsumerState<CatalogScreen> {
           ),
         Expanded(
           child: RefreshIndicator(
-            onRefresh: ref.read(catalogControllerProvider.notifier).refresh,
+            onRefresh: () => ref
+                .refresh(catalogControllerProvider.future)
+                .then<void>((_) {}),
             child: visible.when(
               loading: () => const Center(child: CircularProgressIndicator()),
               error: (e, _) => _Message(
@@ -208,6 +213,7 @@ class _SortFilterSheet extends ConsumerWidget {
       StatusFilter.unread: 'Unread',
       StatusFilter.inProgress: 'In progress',
       StatusFilter.lastRead: 'Last read',
+      StatusFilter.finished: 'Finished',
     };
     return SafeArea(
       child: Padding(

@@ -1,6 +1,5 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Editorial, warm "archive" look: ink on parchment, oxblood / amber accents.
 abstract final class AppTheme {
   static const _serif = TextStyle(
       fontFamily: 'serif', fontWeight: FontWeight.w600, letterSpacing: .3);

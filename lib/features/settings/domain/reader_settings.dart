@@ -6,6 +6,8 @@ enum ReaderFont { sans, serif, mono }
 
 enum ReaderAlign { left, justified }
 
+final Expando<ThemeData> _chromeThemeCache = Expando<ThemeData>('chromeTheme');
+
 @immutable
 class ReaderPalette {
   const ReaderPalette(this.bg, this.ink, this.muted, this.surface, this.accent,
@@ -13,7 +15,9 @@ class ReaderPalette {
   final Color bg, ink, muted, surface, accent;
   final Brightness brightness;
 
-  ThemeData chromeTheme() => ThemeData(
+  ThemeData chromeTheme() => _chromeThemeCache[this] ??= _buildChromeTheme();
+
+  ThemeData _buildChromeTheme() => ThemeData(
         useMaterial3: true,
         brightness: brightness,
         scaffoldBackgroundColor: bg,
@@ -99,7 +103,6 @@ class ReaderSettings {
         vPad: vPad ?? this.vPad,
       );
 
-  /// True when a change alters text layout (so reading position must be re-anchored).
   bool layoutDiffers(ReaderSettings o) =>
       font != o.font ||
       fontSize != o.fontSize ||

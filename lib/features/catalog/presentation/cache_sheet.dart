@@ -1,8 +1,8 @@
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/confirm_dialog.dart';
 import '../data/catalog_repository.dart';
 import 'catalog_controller.dart';
 
@@ -53,6 +53,27 @@ class _CacheSheetState extends ConsumerState<CacheSheet> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _confirmDeleteAll(CatalogRepository repo) async {
+    final ok = await confirmAction(
+      context,
+      title: 'Delete downloads?',
+      message: 'Every downloaded book will be removed from this device. '
+          'Your reading progress is kept, and you can download them again later.',
+      confirmLabel: 'Delete all',
+    );
+    if (!ok || !mounted) return;
+    await _runCacheAction(
+      action: repo.deleteAllDownloads,
+      afterAction: () async {
+        await ref.read(catalogControllerProvider.notifier).reloadLocal();
+        _refresh();
+      },
+      successMessage: 'All downloaded books deleted.',
+      failureMessage: 'Could not delete downloaded books.',
+      closeOnSuccess: true,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final repo = ref.read(catalogRepositoryProvider);
@@ -72,28 +93,19 @@ class _CacheSheetState extends ConsumerState<CacheSheet> {
               FutureBuilder<({int count, int bytes})>(
                 future: _stats,
                 builder: (_, snap) => Text(
-                  snap.hasData
-                      ? '${snap.data!.count} books downloaded · ${(snap.data!.bytes / 1048576).toStringAsFixed(2)} MB'
-                      : 'Calculating…',
+                  snap.hasError
+                      ? 'Could not read storage usage.'
+                      : snap.hasData
+                          ? '${snap.data!.count} books downloaded · ${(snap.data!.bytes / 1048576).toStringAsFixed(2)} MB'
+                          : 'Calculating…',
                 ),
               ),
               const SizedBox(height: 8),
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.delete_forever_outlined),
+                leading: const Icon(Icons.file_download_off_outlined),
                 title: const Text('Delete all downloaded books'),
-                onTap: () => _runCacheAction(
-                  action: repo.deleteAllDownloads,
-                  afterAction: () async {
-                    await ref
-                        .read(catalogControllerProvider.notifier)
-                        .reloadLocal();
-                    _refresh();
-                  },
-                  successMessage: 'All downloaded books deleted.',
-                  failureMessage: 'Could not delete downloaded books.',
-                  closeOnSuccess: true,
-                ),
+                onTap: () => _confirmDeleteAll(repo),
               ),
               ListTile(
                 contentPadding: EdgeInsets.zero,

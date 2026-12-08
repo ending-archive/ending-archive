@@ -69,6 +69,7 @@ class Book {
   String get fileUrl => UrlResolver.resolve(file);
   bool get isDownloaded => localPath != null;
   bool get hasUpdate => isDownloaded && downloadedVersion != version;
+  bool get isFinished => percent >= 0.98;
   bool get inProgress => percent > 0 && percent < 0.98;
   bool get isUnread => lastReadAt == null && percent == 0;
 }
