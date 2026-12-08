@@ -118,17 +118,6 @@ class _CacheSheetState extends ConsumerState<CacheSheet> {
                   closeOnSuccess: true,
                 ),
               ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.cloud_off_outlined),
-                title: const Text('Clear cached catalog'),
-                onTap: () => _runCacheAction(
-                  action: repo.clearCatalogCache,
-                  successMessage: 'Cached catalog cleared.',
-                  failureMessage: 'Could not clear cached catalog.',
-                  closeOnSuccess: true,
-                ),
-              ),
             ]),
       ),
     );

@@ -12,6 +12,21 @@ import '../../settings/presentation/reader_settings_sheet.dart';
 import '../../settings/presentation/settings_controller.dart';
 import 'reader_document.dart';
 
+/// The ONE text style used both to render paragraphs and to measure them.
+/// `inherit: false` guarantees nothing is merged in from a DefaultTextStyle,
+/// so the TextPainter and the Text widget always wrap identically.
+TextStyle readerTextStyle(ReaderSettings s, ReaderPalette pal) => TextStyle(
+  inherit: false,
+  fontFamily: s.font.family,
+  fontSize: s.fontSize,
+  height: s.lineHeight,
+  fontWeight: FontWeight.w400,
+  fontStyle: FontStyle.normal,
+  letterSpacing: 0,
+  wordSpacing: 0,
+  color: pal.ink,
+);
+
 class ReaderScreen extends ConsumerStatefulWidget {
   const ReaderScreen({super.key, required this.bookId});
   final int bookId;
@@ -35,7 +50,18 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
   String _title = '';
   Object? _error;
   bool _chrome = true;
+
+  /// True while a position restore is in progress (scroll tracking is paused).
   bool _restoring = true;
+
+  /// False until the first restore finishes. Only then is the page hidden
+  /// behind a spinner; later relayouts (settings changes) stay visible.
+  bool _loadedOnce = false;
+
+  /// Bumped for every new restore request. Older restore chains compare their
+  /// captured value and silently stop, so rapid setting changes cannot race.
+  int _restoreGen = 0;
+
   Timer? _debounce;
   int _index = 0;
   int _charOffset = 0;
@@ -61,6 +87,7 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     WidgetsBinding.instance.removeObserver(this);
     _debounce?.cancel();
     _positions.itemPositions.removeListener(_onScroll);
+    _restoreGen++; // invalidate any pending restore callbacks
     _save();
     _metricsPainter?.dispose();
     _percent.dispose();
@@ -81,7 +108,8 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
         throw const FileSystemException('Book file missing');
       }
       final doc = await ReaderDocument.fromBytes(
-          await File(book.localPath!).readAsBytes());
+        await File(book.localPath!).readAsBytes(),
+      );
       if (doc.blocks.isEmpty) {
         throw const FormatException('This book is empty.');
       }
@@ -89,6 +117,7 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
       final len = doc.blocks[idx].length;
       final charOffset = book.charOffset.clamp(0, len);
       if (!mounted) return;
+      final gen = ++_restoreGen;
       setState(() {
         _doc = doc;
         _title = book.title;
@@ -96,17 +125,20 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
         _charOffset = charOffset;
         _percent.value = doc.percentAt(idx, charOffset);
       });
-      WidgetsBinding.instance
-          .addPostFrameCallback((_) => _restore(_index, _charOffset));
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _restore(_index, _charOffset, gen),
+      );
     } catch (e) {
       if (mounted) setState(() => _error = e);
     }
   }
 
-  void _restore(int i, int charOffset, [int attempt = 0]) {
-    if (!mounted) return;
+  bool _stale(int gen) => !mounted || gen != _restoreGen;
+
+  void _restore(int i, int charOffset, int gen, [int attempt = 0]) {
+    if (_stale(gen)) return;
     if (!_scroll.isAttached || _viewportHeight <= 0 || _textWidth <= 0) {
-      _retryRestore(i, charOffset, attempt);
+      _retryRestore(i, charOffset, gen, attempt);
       return;
     }
     final doc = _doc;
@@ -114,13 +146,14 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     final settings = ref.read(readerSettingsProvider);
     final painter = _paragraphMetrics(i, settings);
     final offset = charOffset.clamp(0, doc.blocks[i].length);
-    final caretY =
-        painter.getOffsetForCaret(TextPosition(offset: offset), Rect.zero).dy;
+    final caretY = painter
+        .getOffsetForCaret(TextPosition(offset: offset), Rect.zero)
+        .dy;
     _scroll.jumpTo(index: i);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (_stale(gen)) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+        if (_stale(gen)) return;
         ItemPosition? position;
         for (final item in _positions.itemPositions.value) {
           if (item.index == i) {
@@ -129,39 +162,41 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
           }
         }
         if (position == null || !_scroll.isAttached) {
-          _retryRestore(i, charOffset, attempt);
+          _retryRestore(i, charOffset, gen, attempt);
           return;
         }
-        final currentCaretY = position.itemLeadingEdge * _viewportHeight +
+        final currentCaretY =
+            position.itemLeadingEdge * _viewportHeight +
             settings.vPad / 2 +
             caretY;
         final scrollDelta = currentCaretY - _readingAnchor;
         if (scrollDelta.abs() < 0.5) {
-          _finishRestore();
+          _finishRestore(gen);
           return;
         }
         _scrollOffset
             .animateScroll(
-          offset: scrollDelta,
-          duration: const Duration(milliseconds: 1),
-        )
+              offset: scrollDelta,
+              duration: const Duration(milliseconds: 1),
+            )
             .then((_) {
-          if (!mounted) return;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _finishRestore();
-          });
-        });
+              if (_stale(gen)) return;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                _finishRestore(gen);
+              });
+            });
       });
     });
   }
 
-  void _retryRestore(int i, int charOffset, int attempt) {
+  void _retryRestore(int i, int charOffset, int gen, int attempt) {
     if (attempt >= _maxRestoreAttempts) {
-      _finishRestore();
+      _finishRestore(gen);
       return;
     }
-    WidgetsBinding.instance
-        .addPostFrameCallback((_) => _restore(i, charOffset, attempt + 1));
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _restore(i, charOffset, gen, attempt + 1),
+    );
   }
 
   TextPainter _paragraphMetrics(int index, ReaderSettings settings) {
@@ -176,15 +211,11 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     }
 
     _metricsPainter?.dispose();
-    final style = DefaultTextStyle.of(context).style.merge(
-          TextStyle(
-            fontFamily: settings.font.family,
-            fontSize: settings.fontSize,
-            height: settings.lineHeight,
-          ),
-        );
     final painter = TextPainter(
-      text: TextSpan(text: _doc!.blocks[index], style: style),
+      text: TextSpan(
+        text: _doc!.blocks[index],
+        style: readerTextStyle(settings, settings.theme.palette),
+      ),
       textAlign: settings.align == ReaderAlign.justified
           ? TextAlign.justify
           : TextAlign.left,
@@ -200,9 +231,12 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     return _metricsPainter = painter;
   }
 
-  void _finishRestore() {
-    if (!mounted || !_restoring) return;
-    setState(() => _restoring = false);
+  void _finishRestore(int gen) {
+    if (_stale(gen) || !_restoring) return;
+    setState(() {
+      _restoring = false;
+      _loadedOnce = true;
+    });
   }
 
   void _onScroll() {
@@ -213,27 +247,37 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     final visible = _positions.itemPositions.value.toList()
       ..sort((a, b) => a.index.compareTo(b.index));
     if (visible.isEmpty) return;
+    final lastPosition = visible.last;
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    final endLimit = _viewportHeight - _readingAnchor - bottomInset + 2;
+    final atDocumentEnd =
+        lastPosition.index == doc.blocks.length - 1 &&
+        lastPosition.itemTrailingEdge * _viewportHeight <= endLimit;
     final readingPosition = visible.where(
       (p) => p.itemTrailingEdge * _viewportHeight > _readingAnchor,
     );
-    final position =
-        readingPosition.isEmpty ? visible.last : readingPosition.first;
+    final position = readingPosition.isEmpty
+        ? visible.last
+        : readingPosition.first;
     final settings = ref.read(readerSettingsProvider);
     final painter = _paragraphMetrics(position.index, settings);
-    final textY = (_readingAnchor -
-            position.itemLeadingEdge * _viewportHeight -
-            settings.vPad / 2)
-        .clamp(0.0, painter.height)
-        .toDouble();
-    _index = position.index;
-    final textX =
-        Directionality.of(context) == TextDirection.rtl ? _textWidth : 0.0;
-    _charOffset =
-        painter.getPositionForOffset(Offset(textX, textY)).offset.clamp(
-              0,
-              doc.blocks[_index].length,
-            );
-    _percent.value = doc.percentAt(_index, _charOffset);
+    final textY =
+        (_readingAnchor -
+                position.itemLeadingEdge * _viewportHeight -
+                settings.vPad / 2)
+            .clamp(0.0, painter.height)
+            .toDouble();
+    _index = atDocumentEnd ? lastPosition.index : position.index;
+    final textX = Directionality.of(context) == TextDirection.rtl
+        ? _textWidth
+        : 0.0;
+    _charOffset = atDocumentEnd
+        ? doc.blocks[_index].length
+        : painter
+              .getPositionForOffset(Offset(textX, textY))
+              .offset
+              .clamp(0, doc.blocks[_index].length);
+    _percent.value = atDocumentEnd ? 1 : doc.percentAt(_index, _charOffset);
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 500), _save);
   }
@@ -243,7 +287,11 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     if (doc == null || _restoring) return;
     try {
       await _repo.saveProgress(
-          widget.bookId, _index, _charOffset, _percent.value);
+        widget.bookId,
+        _index,
+        _charOffset,
+        _percent.value,
+      );
     } catch (_) {
       // Never let a failed progress write crash the reader (or dispose()).
     }
@@ -255,19 +303,28 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
     ref.listen<ReaderSettings>(readerSettingsProvider, (prev, next) {
       if (prev == null || _doc == null || !prev.layoutDiffers(next)) return;
       final i = _index, offset = _charOffset;
+      final gen = ++_restoreGen; // cancels any restore already in flight
       setState(() => _restoring = true);
-      WidgetsBinding.instance.addPostFrameCallback((_) => _restore(i, offset));
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _restore(i, offset, gen),
+      );
     });
     final pal = s.theme.palette;
     final theme = pal.chromeTheme();
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
 
-    final iconBrightness =
-        pal.brightness == Brightness.dark ? Brightness.light : Brightness.dark;
+    final iconBrightness = pal.brightness == Brightness.dark
+        ? Brightness.light
+        : Brightness.dark;
     final overlay = SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: iconBrightness,
       statusBarBrightness: pal.brightness,
-      systemNavigationBarColor: pal.bg,
+      // Android 15+ is edge-to-edge and ignores a solid nav bar color, so we
+      // go transparent and pad content by the inset ourselves.
+      systemNavigationBarColor: Colors.transparent,
+      systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarContrastEnforced: false,
       systemNavigationBarIconBrightness: iconBrightness,
     );
 
@@ -283,78 +340,89 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
           },
           child: Scaffold(
             backgroundColor: pal.bg,
-            body: Stack(children: [
-              SafeArea(
-                bottom: false,
-                child: _body(s, pal),
-              ),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: AnimatedSlide(
-                  offset: Offset(0, _chrome ? 0 : -1),
-                  duration: const Duration(milliseconds: 200),
-                  child: Material(
-                    color: pal.bg,
-                    child: SafeArea(
-                      bottom: false,
-                      child: SizedBox(
-                        height: 56,
-                        child: Row(children: [
-                          BackButton(
-                              color: pal.ink,
-                              onPressed: () => Navigator.maybePop(context)),
-                          Expanded(
-                            child: Text(_title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
+            body: Stack(
+              children: [
+                SafeArea(bottom: false, child: _body(s, pal)),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: AnimatedSlide(
+                    offset: Offset(0, _chrome ? 0 : -1),
+                    duration: const Duration(milliseconds: 200),
+                    child: Material(
+                      color: pal.bg,
+                      child: SafeArea(
+                        bottom: false,
+                        child: SizedBox(
+                          height: 56,
+                          child: Row(
+                            children: [
+                              BackButton(
+                                color: pal.ink,
+                                onPressed: () => Navigator.maybePop(context),
+                              ),
+                              Expanded(
+                                child: Text(
+                                  _title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
                                     fontFamily: 'serif',
                                     fontSize: 18,
-                                    color: pal.ink)),
+                                    color: pal.ink,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Reading settings',
+                                icon: Icon(Icons.text_fields, color: pal.ink),
+                                onPressed: () => showModalBottomSheet<void>(
+                                  context: context,
+                                  backgroundColor: Colors.transparent,
+                                  elevation: 0,
+                                  isScrollControlled: true,
+                                  clipBehavior: Clip.antiAlias,
+                                  builder: (_) => const ReaderSettingsSheet(),
+                                ),
+                              ),
+                            ],
                           ),
-                          IconButton(
-                            tooltip: 'Reading settings',
-                            icon: Icon(Icons.text_fields, color: pal.ink),
-                            onPressed: () => showModalBottomSheet<void>(
-                              context: context,
-                              backgroundColor: Colors.transparent,
-                              elevation: 0,
-                              isScrollControlled: true,
-                              clipBehavior: Clip.antiAlias,
-                              builder: (_) => const ReaderSettingsSheet(),
-                            ),
-                          ),
-                        ]),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: ValueListenableBuilder<double>(
-                  valueListenable: _percent,
-                  builder: (_, v, __) =>
-                      Column(mainAxisSize: MainAxisSize.min, children: [
-                    if (_chrome)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Text('${(v * 100).toStringAsFixed(1)}%',
-                            style: TextStyle(color: pal.muted, fontSize: 12)),
-                      ),
-                    LinearProgressIndicator(
-                        value: v,
-                        minHeight: 2,
-                        color: pal.accent,
-                        backgroundColor: Colors.transparent),
-                  ]),
+                // Progress sits ABOVE the system gesture / nav bar inset.
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: bottomInset,
+                  child: ValueListenableBuilder<double>(
+                    valueListenable: _percent,
+                    builder: (_, v, __) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_chrome)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              '${(v * 100).toStringAsFixed(1)}%',
+                              style: TextStyle(color: pal.muted, fontSize: 12),
+                            ),
+                          ),
+                        LinearProgressIndicator(
+                          value: v,
+                          minHeight: 2,
+                          color: pal.accent,
+                          backgroundColor: Colors.transparent,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-              ),
-            ]),
+              ],
+            ),
           ),
         ),
       ),
@@ -366,27 +434,32 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(32),
-          child: Text('Could not open this book.\n$_error',
-              textAlign: TextAlign.center, style: TextStyle(color: pal.ink)),
+          child: Text(
+            'Could not open this book.\n$_error',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: pal.ink),
+          ),
         ),
       );
     }
     final doc = _doc;
     if (doc == null) return const Center(child: CircularProgressIndicator());
 
-    final style = TextStyle(
-      fontFamily: s.font.family,
-      fontSize: s.fontSize,
-      height: s.lineHeight,
-      color: pal.ink,
-    );
-    final align =
-        s.align == ReaderAlign.justified ? TextAlign.justify : TextAlign.left;
+    // Same style object the TextPainter uses (see readerTextStyle).
+    final style = readerTextStyle(s, pal);
+    final align = s.align == ReaderAlign.justified
+        ? TextAlign.justify
+        : TextAlign.left;
+
+    // Only the very first load hides the page. Later relayouts keep the text
+    // visible so the effect of a setting change can be seen immediately.
+    final hide = _restoring && !_loadedOnce;
 
     final reader = LayoutBuilder(
       builder: (context, constraints) {
         _viewportHeight = constraints.maxHeight;
         _textWidth = constraints.maxWidth - s.hPad * 2;
+        final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
         return GestureDetector(
           behavior: HitTestBehavior.translucent,
           onTap: () => setState(() => _chrome = !_chrome),
@@ -397,7 +470,11 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
             itemPositionsListener: _positions,
             initialScrollIndex: _index,
             padding: EdgeInsets.fromLTRB(
-                s.hPad, _readingAnchor, s.hPad, _readingAnchor),
+              s.hPad,
+              _readingAnchor,
+              s.hPad,
+              _readingAnchor + bottomInset,
+            ),
             itemBuilder: (_, i) => Padding(
               padding: EdgeInsets.symmetric(vertical: s.vPad / 2),
               child: Text(doc.blocks[i], textAlign: align, style: style),
@@ -412,10 +489,9 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen>
       children: [
         IgnorePointer(
           ignoring: _restoring,
-          child: Opacity(opacity: _restoring ? 0 : 1, child: reader),
+          child: Opacity(opacity: hide ? 0 : 1, child: reader),
         ),
-        if (_restoring)
-          Center(child: CircularProgressIndicator(color: pal.accent)),
+        if (hide) Center(child: CircularProgressIndicator(color: pal.accent)),
       ],
     );
   }

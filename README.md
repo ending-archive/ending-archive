@@ -4,7 +4,7 @@ Offline-first reader for the catalog at `https://ending-archive.github.io/books.
 
 ## Setup
 1. `flutter create --platforms=android .` inside this folder (generates `android/`; `lib/` and `pubspec.yaml` are kept).
-2. In `android/app/build.gradle` set `minSdkVersion 21` (or higher). `INTERNET` permission is added by the template for debug; add `<uses-permission android:name="android.permission.INTERNET"/>` to `android/app/src/main/AndroidManifest.xml` for release.
+2. `INTERNET` permission is added by the template for debug; add `<uses-permission android:name="android.permission.INTERNET"/>` to `android/app/src/main/AndroidManifest.xml` for release.
 3. `flutter pub get`
 4. `flutter run`
 

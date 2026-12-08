@@ -131,9 +131,8 @@ class _CatalogScreenState extends ConsumerState<CatalogScreen> {
           ),
         Expanded(
           child: RefreshIndicator(
-            onRefresh: () => ref
-                .refresh(catalogControllerProvider.future)
-                .then<void>((_) {}),
+            onRefresh: () =>
+                ref.read(catalogControllerProvider.notifier).refresh(),
             child: visible.when(
               loading: () => const Center(child: CircularProgressIndicator()),
               error: (e, _) => _Message(

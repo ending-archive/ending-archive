@@ -79,6 +79,12 @@ class ReaderSettings {
     this.vPad = 10,
   });
 
+  // Allowed ranges. Keep in sync with the steppers in reader_settings_sheet.
+  static const double minFontSize = 12, maxFontSize = 34;
+  static const double minLineHeight = 1.1, maxLineHeight = 2.4;
+  static const double minHPad = 4, maxHPad = 56;
+  static const double minVPad = 0, maxVPad = 40;
+
   final ReaderTheme theme;
   final ReaderFont font;
   final ReaderAlign align;
@@ -103,6 +109,45 @@ class ReaderSettings {
         vPad: vPad ?? this.vPad,
       );
 
+  /// Returns a copy with every numeric value forced into its allowed range.
+  ReaderSettings clamped() => ReaderSettings(
+        theme: theme,
+        font: font,
+        align: align,
+        fontSize: fontSize.clamp(minFontSize, maxFontSize).toDouble(),
+        lineHeight: lineHeight.clamp(minLineHeight, maxLineHeight).toDouble(),
+        hPad: hPad.clamp(minHPad, maxHPad).toDouble(),
+        vPad: vPad.clamp(minVPad, maxVPad).toDouble(),
+      );
+
+  /// Enums are stored by *name*, so reordering or inserting enum values
+  /// later never remaps a user's saved choice.
+  Map<String, Object?> toJson() => {
+        'theme': theme.name,
+        'font': font.name,
+        'align': align.name,
+        'fontSize': fontSize,
+        'lineHeight': lineHeight,
+        'hPad': hPad,
+        'vPad': vPad,
+      };
+
+  /// Tolerant: unknown / missing / wrongly-typed values fall back to defaults.
+  factory ReaderSettings.fromJson(Map<String, Object?> j) {
+    const d = ReaderSettings();
+    double num0(Object? v, double def) =>
+        v is num && v.isFinite ? v.toDouble() : def;
+    return ReaderSettings(
+      theme: ReaderTheme.values.asNameMap()[j['theme']] ?? d.theme,
+      font: ReaderFont.values.asNameMap()[j['font']] ?? d.font,
+      align: ReaderAlign.values.asNameMap()[j['align']] ?? d.align,
+      fontSize: num0(j['fontSize'], d.fontSize),
+      lineHeight: num0(j['lineHeight'], d.lineHeight),
+      hPad: num0(j['hPad'], d.hPad),
+      vPad: num0(j['vPad'], d.vPad),
+    ).clamped();
+  }
+
   bool layoutDiffers(ReaderSettings o) =>
       font != o.font ||
       fontSize != o.fontSize ||
@@ -110,4 +155,20 @@ class ReaderSettings {
       hPad != o.hPad ||
       vPad != o.vPad ||
       align != o.align;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ReaderSettings &&
+          other.theme == theme &&
+          other.font == font &&
+          other.align == align &&
+          other.fontSize == fontSize &&
+          other.lineHeight == lineHeight &&
+          other.hPad == hPad &&
+          other.vPad == vPad;
+
+  @override
+  int get hashCode =>
+      Object.hash(theme, font, align, fontSize, lineHeight, hPad, vPad);
 }

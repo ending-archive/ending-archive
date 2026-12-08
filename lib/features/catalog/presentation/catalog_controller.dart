@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -11,17 +13,38 @@ T _enumFromIndex<T extends Enum>(List<T> values, int? index, T fallback) =>
         : fallback;
 
 class CatalogController extends AsyncNotifier<CatalogResult> {
+  Future<void>? _inFlight;
+
   @override
   Future<CatalogResult> build() async {
     final repo = ref.read(catalogRepositoryProvider);
     final local = await repo.loadLocal();
     if (local != null) {
-      Future<void>(() async {
-        state = await AsyncValue.guard(repo.load);
-      });
+      // Show local data right away; sync in the background. Scheduled on the
+      // event queue so it can never publish state before build() completes.
+      unawaited(Future<void>(refresh));
       return local;
     }
     return repo.load();
+  }
+
+  /// Syncs with the network and resolves only when that is finished, so
+  /// pull-to-refresh shows its spinner for the real duration.
+  /// Concurrent calls share a single in-flight request.
+  Future<void> refresh() =>
+      _inFlight ??= _refresh().whenComplete(() => _inFlight = null);
+
+  Future<void> _refresh() async {
+    final repo = ref.read(catalogRepositoryProvider);
+    try {
+      final r = await repo.load();
+      // Re-read the DB at assignment time. r.books may be seconds old and a
+      // download could have completed meanwhile.
+      state = AsyncData(CatalogResult(await repo.all(), offline: r.offline));
+    } catch (e, st) {
+      // Never replace books that are already on screen with an error.
+      if (state.valueOrNull == null) state = AsyncError(e, st);
+    }
   }
 
   Future<void> reloadLocal() async {

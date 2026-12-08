@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
@@ -33,10 +34,11 @@ class CatalogRepository {
   static const _chunkTimeout = Duration(seconds: 30);
 
   Future<Directory> _docs() => getApplicationDocumentsDirectory();
-  Future<File> _catalogCache() async =>
-      File(p.join((await _docs()).path, 'books.json'));
 
   // --- catalog
+  //
+  // SQLite is the single source of truth for the catalog. The old books.json
+  // cache file duplicated what the database already holds, so it is gone.
 
   Future<CatalogResult?> loadLocal() async {
     final books = await all();
@@ -44,78 +46,28 @@ class CatalogRepository {
     return CatalogResult(books, offline: false);
   }
 
+  /// Network first. On any failure we keep working from SQLite and flag
+  /// the result as offline. Throws [CatalogUnavailable] only if there is
+  /// nothing local either.
   Future<CatalogResult> load() async {
-    final cache = await _catalogCache();
-
     List<Book>? remote;
-    String? rawRemote;
     try {
       final r = await _client
           .get(Uri.parse(UrlResolver.catalogUrl))
           .timeout(_catalogTimeout);
       if (r.statusCode != 200) throw HttpException('HTTP ${r.statusCode}');
-      rawRemote = utf8.decode(r.bodyBytes);
-      remote = _parse(rawRemote);
+      // Decode + parse off the UI isolate.
+      remote = await compute(_parseCatalog, utf8.decode(r.bodyBytes));
     } catch (_) {
       remote = null;
     }
 
-    var offline = false;
-    if (remote != null && rawRemote != null) {
-      await _writeCacheAtomically(cache, rawRemote);
-    } else {
-      offline = true;
-      remote = await _readCacheSafely(cache);
-    }
+    final offline = remote == null;
+    if (remote != null) await _sync(remote, prune: true);
 
-    if (remote != null) await _sync(remote, prune: !offline);
     final books = await all();
-    if (remote == null && books.isEmpty) throw const CatalogUnavailable();
+    if (offline && books.isEmpty) throw const CatalogUnavailable();
     return CatalogResult(books, offline: offline);
-  }
-
-  Future<void> _writeCacheAtomically(File cache, String raw) async {
-    try {
-      final tmp = File('${cache.path}.tmp');
-      await tmp.writeAsString(raw, flush: true);
-      await tmp.rename(cache.path);
-    } catch (_) {
-      // Disk full / I/O error: keep going with the in-memory copy.
-    }
-  }
-
-  Future<List<Book>?> _readCacheSafely(File cache) async {
-    try {
-      if (!await cache.exists()) return null;
-      return _parse(await cache.readAsString());
-    } catch (_) {
-      try {
-        if (cache.existsSync()) await cache.delete();
-      } catch (_) {}
-      return null;
-    }
-  }
-
-  List<Book> _parse(String raw) {
-    final d = jsonDecode(raw);
-    final Object? list = d is List ? d : (d is Map ? d['books'] : null);
-    if (list is! List) {
-      throw const FormatException('Catalog has no book list.');
-    }
-    final out = <Book>[];
-    final seen = <int>{};
-    for (final e in list) {
-      if (e is! Map<String, dynamic>) continue;
-      try {
-        final b = Book.fromRemote(e);
-        if (b.file.trim().isEmpty) continue;
-        if (!seen.add(b.id)) continue;
-        out.add(b);
-      } catch (_) {
-        // Bad entry (missing / non-numeric id, wrong types): skip it only.
-      }
-    }
-    return out;
   }
 
   Future<void> _sync(List<Book> remote, {bool prune = false}) async {
@@ -158,7 +110,7 @@ class CatalogRepository {
     final rows = await _db.query('books', where: 'id = ?', whereArgs: [id]);
     if (rows.isEmpty) return null;
     final b = Book.fromRow(rows.first);
-    if (b.localPath != null && !File(b.localPath!).existsSync()) {
+    if (b.localPath != null && !await File(b.localPath!).exists()) {
       await _db.update(
           'books', {'local_path': null, 'downloaded_version': null},
           where: 'id = ?', whereArgs: [id]);
@@ -174,7 +126,7 @@ class CatalogRepository {
     await dir.create(recursive: true);
     final target = File(p.join(dir.path, '${b.id}.txt'));
     final tmp = File('${target.path}.part');
-    if (tmp.existsSync()) await tmp.delete();
+    if (await tmp.exists()) await tmp.delete();
 
     final res = await _client
         .send(http.Request('GET', Uri.parse(b.fileUrl)))
@@ -188,12 +140,20 @@ class CatalogRepository {
 
     final sink = tmp.openWrite();
     var got = 0;
+    var lastReported = -1.0;
     final total = res.contentLength ?? 0;
     try {
       await for (final chunk in res.stream.timeout(_chunkTimeout)) {
         sink.add(chunk);
         got += chunk.length;
-        if (total > 0) onProgress((got / total).clamp(0.0, 1.0));
+        if (total > 0) {
+          final f = (got / total).clamp(0.0, 1.0);
+          // Report at most once per 1% so the UI is not rebuilt per chunk.
+          if (f - lastReported >= 0.01 || (f >= 1.0 && lastReported < 1.0)) {
+            lastReported = f;
+            onProgress(f);
+          }
+        }
       }
       await sink.flush();
       await sink.close();
@@ -201,11 +161,11 @@ class CatalogRepository {
       try {
         await sink.close();
       } catch (_) {}
-      if (tmp.existsSync()) await tmp.delete();
+      if (await tmp.exists()) await tmp.delete();
       rethrow;
     }
     if (got == 0) {
-      if (tmp.existsSync()) await tmp.delete();
+      if (await tmp.exists()) await tmp.delete();
       throw const HttpException('Downloaded file is empty.');
     }
     await tmp.rename(target.path);
@@ -253,9 +213,9 @@ class CatalogRepository {
     final b = await byId(id);
     if (b?.localPath != null) {
       final f = File(b!.localPath!);
-      if (f.existsSync()) await f.delete();
+      if (await f.exists()) await f.delete();
       final part = File('${b.localPath!}.part');
-      if (part.existsSync()) await part.delete();
+      if (await part.exists()) await part.delete();
     }
     await _db.update('books', {'local_path': null, 'downloaded_version': null},
         where: 'id = ?', whereArgs: [id]);
@@ -267,19 +227,39 @@ class CatalogRepository {
     }
   }
 
-  Future<void> clearCatalogCache() async {
-    final f = await _catalogCache();
-    if (f.existsSync()) await f.delete();
-  }
-
   Future<({int count, int bytes})> downloadStats() async {
     var n = 0, bytes = 0;
     for (final b in await all()) {
-      if (b.localPath != null && File(b.localPath!).existsSync()) {
+      if (b.localPath == null) continue;
+      final f = File(b.localPath!);
+      if (await f.exists()) {
         n++;
-        bytes += File(b.localPath!).lengthSync();
+        bytes += await f.length();
       }
     }
     return (count: n, bytes: bytes);
   }
+}
+
+/// Top-level so it can run in an isolate via [compute].
+List<Book> _parseCatalog(String raw) {
+  final d = jsonDecode(raw);
+  final Object? list = d is List ? d : (d is Map ? d['books'] : null);
+  if (list is! List) {
+    throw const FormatException('Catalog has no book list.');
+  }
+  final out = <Book>[];
+  final seen = <int>{};
+  for (final e in list) {
+    if (e is! Map<String, dynamic>) continue;
+    try {
+      final b = Book.fromRemote(e);
+      if (b.file.trim().isEmpty) continue;
+      if (!seen.add(b.id)) continue;
+      out.add(b);
+    } catch (_) {
+      // Bad entry (missing / non-numeric id, wrong types): skip it only.
+    }
+  }
+  return out;
 }
